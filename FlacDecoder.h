@@ -41,6 +41,8 @@ private:
 
 	CStream m_stream;
 	long m_framesize;
+	__int64 m_endpos;	// file position after the last whole frame (or the metadata), -1 if not known
 
 	void Truncated();
+	void UpdateEndPos();
 };

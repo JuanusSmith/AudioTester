@@ -31,6 +31,7 @@ expected = {
     'good_unknown_length.flac': 'PASS',
     'good.ogg': 'PASS',
     'good.wv': 'PASS',
+    'good_dsd.wv': 'PASS',
     'good.mp3': 'PASS',
     'good_crc.mp3': 'PASS',
     'good_id3v2.mp3': 'PASS',
@@ -72,6 +73,24 @@ expected['free_format_short_frame.mp3'] = 'FAIL'
 bad_tag = bytearray(b'ID3\x03\x00\x00\x00\x00\x01\x90') + bytes(0x290) + mp3
 write('bad_id3v2_size.mp3', bad_tag)
 expected['bad_id3v2_size.mp3'] = 'FAIL'
+
+# A valid Lyrics3v1 tag shorter than its maximum size, so audio (with zero bytes) comes before it in the block searched
+write('good_lyrics3v1.mp3', mp3 + b'LYRICSBEGIN' + b'[00:01]la la la\r\n' * 10 + b'LYRICSEND' + b'TAG' + bytes(125))
+expected['good_lyrics3v1.mp3'] = 'PASS'
+
+# FLAC with an unknown length, cut inside the metadata and one byte into a frame header
+unknown = read('good_unknown_length.flac')
+write('truncated_metadata.flac', unknown[:60])
+write('truncated_frame_header.flac', unknown[:unknown.index(b'\xff\xf8', len(unknown) // 2) + 1])
+expected['truncated_metadata.flac'] = 'FAIL'
+expected['truncated_frame_header.flac'] = 'FAIL'
+
+# DSD WavPack
+dsd = read('good_dsd.wv')
+write('truncated_dsd.wv', truncate(dsd))
+write('flipped_dsd.wv', flip(dsd, len(dsd) // 2))
+expected['truncated_dsd.wv'] = 'FAIL'
+expected['flipped_dsd.wv'] = 'FAIL'
 
 # Not audio at all, and empty files
 junk = bytes((i * 37 + 11) & 0xFF for i in range(50000))

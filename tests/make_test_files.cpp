@@ -177,6 +177,38 @@ static bool WriteWavPack(const string& path, vector<int> samples)
 	return ok;
 }
 
+// One second of 2.8MHz stereo DSD, packed as WavPack's encoder does for a .dff file: each sample is a byte of 8 bits
+static bool WriteWavPackDsd(const string& path)
+{
+	FILE* f = fopen(path.c_str(), "wb");
+	if (!f)
+		return false;
+	const int count = 2822400 / 8;
+	vector<int32_t> samples(count * CHANNELS);
+	unsigned int seed = 1;
+	for (size_t i = 0; i < samples.size(); i++)
+	{
+		static const unsigned char patterns[4] = { 0x69, 0x96, 0x5a, 0xa5 };
+		seed = seed * 1103515245 + 12345;
+		samples[i] = patterns[(seed >> 16) & 3];
+	}
+	WavpackContext* wpc = WavpackOpenFileOutput(WvWrite, f, 0);
+	WavpackConfig cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.bits_per_sample = 8;
+	cfg.bytes_per_sample = 1;
+	cfg.num_channels = CHANNELS;
+	cfg.channel_mask = 3;
+	cfg.sample_rate = 2822400 / 8;
+	cfg.qmode = QMODE_DSD_MSB_FIRST;
+	bool ok = WavpackSetConfiguration64(wpc, &cfg, count, 0) && WavpackPackInit(wpc);
+	ok = ok && WavpackPackSamples(wpc, samples.data(), count);
+	ok = ok && WavpackFlushSamples(wpc);
+	WavpackCloseFile(wpc);
+	fclose(f);
+	return ok;
+}
+
 static unsigned short Crc16(int crc, const unsigned char* buf, int length)	// Same as CMP3Decoder::CRC16
 {
 	for (int i = 0; i < length; i++)
@@ -277,6 +309,7 @@ int main(int argc, char** argv)
 		{ "good_unknown_length.flac", WriteFlacUnknownLength(dir + "good_unknown_length.flac", samples) },
 		{ "good.ogg", WriteVorbis(dir + "good.ogg", samples) },
 		{ "good.wv", WriteWavPack(dir + "good.wv", samples) },
+		{ "good_dsd.wv", WriteWavPackDsd(dir + "good_dsd.wv") },
 		{ "good.mp3", WriteMp3(dir + "good.mp3", false, 0) },
 		{ "good_crc.mp3", WriteMp3(dir + "good_crc.mp3", true, 0) },
 		{ "good_id3v2.mp3", WriteMp3(dir + "good_id3v2.mp3", false, 512) },

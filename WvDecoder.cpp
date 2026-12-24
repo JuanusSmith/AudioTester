@@ -72,7 +72,8 @@ CWvDecoder::CWvDecoder(const wchar_t *filename)
 	m_reader.set_pos_abs=set_pos_abs;
 	m_reader.set_pos_rel=set_pos_rel;
 	char error[80];
-	m_wpc=WavpackOpenFileInputEx64(&m_reader,&m_stream,wvc,error,OPEN_WVC,0);
+	// Without OPEN_DSD_NATIVE the library refuses to open DSD files
+	m_wpc=WavpackOpenFileInputEx64(&m_reader,&m_stream,wvc,error,OPEN_WVC|OPEN_DSD_NATIVE,0);
 	if(m_wpc&&WavpackGetNumChannels(m_wpc)>0)
 	{
 		m_samples=WavpackGetNumSamples64(m_wpc);
