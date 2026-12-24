@@ -1,0 +1,107 @@
+# Builds the release exes, runs the tests on them and uploads the release zip as an artifact.
+# The artifact is named after the exe's version. Publishing a release is done by hand.
+name: Build
+
+on:
+  push:
+    branches: [main, 'claude/**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Find Visual Studio 2026
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          & $vswhere -products * -format value -property displayName
+          $msbuild = & $vswhere -latest -version '[18,19)' -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
+          if (-not $msbuild) { throw 'This runner has no Visual Studio 2026 (v145 toolset).' }
+          "MSBUILD=$msbuild" >> $env:GITHUB_ENV
+
+      - name: Cache codec libraries
+        uses: actions/cache@v5
+        with:
+          path: ~\AppData\Local\vcpkg\archives
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}-${{ github.run_id }}
+          restore-keys: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}-
+
+      - name: Build codec libraries
+        run: |
+          foreach ($arch in 'x64', 'x86') {
+            & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet "$arch-windows-static" "--x-install-root=vcpkg_installed\$arch"
+            if ($LASTEXITCODE) { exit 1 }
+          }
+
+      - name: Build AudioTester
+        run: |
+          foreach ($platform in 'x64', 'Win32') {
+            & $env:MSBUILD AudioTester.vcxproj /m /nologo /v:minimal /p:Configuration=Release "/p:Platform=$platform"
+            if ($LASTEXITCODE) { exit 1 }
+          }
+
+      - name: Build test tools and files
+        run: |
+          cmd /c tests\build_tests.cmd
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory -Force tests\data | Out-Null
+          tests\build\make_test_files.exe tests\data
+          if ($LASTEXITCODE) { exit 1 }
+          python tests\make_damaged_files.py tests\data
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Decoder tests (x64)
+        run: |
+          $expected = @{}
+          Get-Content tests\data\expected.txt | ForEach-Object { $a = $_ -split "`t"; $expected[$a[0]] = $a[1] }
+          $bad = 0
+          foreach ($mode in 0, 1) {
+            $seen = 0
+            tests\build\decoder_test.exe $mode tests\data\*.* | ForEach-Object {
+              $a = $_ -split "`t"
+              if ($expected.ContainsKey($a[0])) {
+                $seen++
+                $ok = $expected[$a[0]] -eq $a[1]
+                if (-not $ok) { $bad++ }
+                "$(if ($ok) { 'ok' } else { 'XX' })  $_"
+              }
+            }
+            "mode ${mode}: $seen of $($expected.Count) files checked"
+            if ($seen -ne $expected.Count) { $bad++ }
+          }
+          if ($bad) { throw "$bad mismatches" }
+
+      - name: GUI test (x64)
+        run: powershell -ExecutionPolicy Bypass -File tests\gui_test.ps1 -Exe x64\Release\AudioTester.exe
+
+      - name: GUI test (Win32)
+        run: powershell -ExecutionPolicy Bypass -File tests\gui_test.ps1 -Exe Release\AudioTester.exe
+
+      - name: Package
+        run: |
+          $version = (Get-Item x64\Release\AudioTester.exe).VersionInfo.ProductVersion.Trim()
+          New-Item -ItemType Directory package | Out-Null
+          Copy-Item x64\Release\AudioTester.exe package\AudioTester64.exe
+          Copy-Item Release\AudioTester.exe package\AudioTester.exe
+          Copy-Item README.md, LICENSE, ORIGINAL_README.txt package
+          $hashes = 'AudioTester64.exe', 'AudioTester.exe' | ForEach-Object { "$((Get-FileHash "package\$_").Hash.ToLower())  $_" }
+          $hashes
+          "## AudioTester $version", '```', $hashes, '```' >> $env:GITHUB_STEP_SUMMARY
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AudioTester-${{ env.VERSION }}
+          path: package
+          if-no-files-found: error
