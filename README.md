@@ -30,6 +30,7 @@ AudioTester was written by **James Chapman** ([vuplayer.com](http://www.vuplayer
 - **Results list:** two failed files whose names Explorer sorts as equal are both listed.
 - **Folder scan:** only junctions and symlinks are skipped, not every reparse point (such as OneDrive folders).
 - **Tests:** 6 more test files covering these fixes (35 in total), and the GUI test checks that a second launch forwards several files as one batch.
+- **Build:** GitHub Actions builds the x64 and Win32 exes with Visual Studio 2026, tests them and packages them for release.
 
 ## What changed in 1.7.2 (2026)
 
@@ -93,7 +94,7 @@ The `tests/` folder (added in 1.7.1) holds:
 - **`decoder_test.cpp`**: runs each file through the same decoder loop as the app, in both in-memory and buffered read modes.
 - **`gui_test.ps1`**: starts the real app window, reads its results and checks them against `expected.txt`. It also checks that the window is per-monitor DPI aware and that a second launch with relative paths forwards its files to the open window. Use `-Data` to point it at a network path.
 
-In 1.7.2, all 29 test files gave the expected result on both the x64 and Win32 builds. The 6 added in 1.7.3 have been checked with a MinGW x64 build under Wine, not yet with the Visual Studio builds. On the same files the original 1.7 exe wrongly fails the valid FLAC with an unknown length, ignores the second launch, and finds no files at all on a network path.
+All 35 test files give the expected result on both the x64 and Win32 builds. GitHub Actions builds both and runs these tests on every change to `main` (`.github/workflows/build.yml`). On the files from 1.7.1, the original 1.7 exe wrongly fails the valid FLAC with an unknown length, ignores the second launch, and finds no files at all on a network path.
 
 ## Building
 

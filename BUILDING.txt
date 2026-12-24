@@ -27,3 +27,9 @@ Testing
    tests\build\decoder_test.exe 1 tests\data\*.*      checks every file with the decoders
    powershell -File tests\gui_test.ps1 -Exe x64\Release\AudioTester.exe
                                                       runs the real window end to end
+
+GitHub Actions
+--------------
+   .github/workflows/build.yml does all of the above for x64 and Win32 on every change to
+   main. The release files are in the "AudioTester-<version>" artifact of each run, and
+   their SHA-256 hashes are in the run summary.
