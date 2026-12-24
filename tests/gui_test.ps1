@@ -1,6 +1,6 @@
 # End-to-end test of the AudioTester window: scans tests\data, reads the results box and checks it
-# against expected.txt, then (optionally) launches a second copy with a relative path to check that
-# the file is forwarded to the window that's already open.
+# against expected.txt, then (optionally) launches a second copy with relative paths to check that
+# the files are forwarded to the window that's already open.
 # usage: powershell -File gui_test.ps1 -Exe <path to AudioTester.exe> [-Data <folder, e.g. a UNC path>] [-SkipForward]
 param([Parameter(Mandatory)][string]$Exe, [string]$Data, [switch]$SkipForward)
 
@@ -73,12 +73,13 @@ else {
 }
 
 if (-not $SkipForward) {
-    # Second copy, started from the data folder with a relative path: it should hand the file to the open window and exit
-    $second = Start-Process -FilePath $Exe -ArgumentList 'good.flac' -WorkingDirectory $data -PassThru
-    $text = Wait-Summary $edit '^1 file scanned' 20
+    # Second copy, started from the data folder with relative paths: it should hand the files to the open window,
+    # to be scanned together, and exit
+    $second = Start-Process -FilePath $Exe -ArgumentList 'good.flac good.mp3' -WorkingDirectory $data -PassThru
+    $text = Wait-Summary $edit '^2 files scanned' 20
     $second.WaitForExit(5000) | Out-Null
-    if ($text -and $text -match 'good\.flac') { Write-Output 'ok   second launch forwarded good.flac (relative path) to the open window' }
-    else { Write-Output 'XX   second launch did not forward its file'; $failures++ }
+    if ($text -and $text -match 'good\.flac' -and $text -match 'good\.mp3') { Write-Output 'ok   second launch forwarded good.flac and good.mp3 (relative paths) to the open window' }
+    else { Write-Output 'XX   second launch did not forward its files'; $failures++ }
 }
 
 [W]::PostMessage($main, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null   # WM_CLOSE

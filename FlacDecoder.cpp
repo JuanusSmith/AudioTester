@@ -23,12 +23,15 @@ CFlacDecoder::CFlacDecoder(const wchar_t* filename)
 	m_rate=0;
 	m_samples=0;
 	m_count=0;
+	m_endpos=0;
 	if(m_stream.Open(filename,m_usemem))
 	{
 		set_md5_checking(true);
 		if(init()==FLAC__STREAM_DECODER_INIT_STATUS_OK)
 		{
 			process_until_end_of_metadata();
+			if(get_state()==FLAC__STREAM_DECODER_SEARCH_FOR_FRAME_SYNC)	// if not, the metadata is incomplete
+				UpdateEndPos();
 			m_count=0;
 			m_opened=1;
 			return;
@@ -103,6 +106,13 @@ long CFlacDecoder::Read()
 				m_framesize=-1;
 				wcscpy_s(m_str,MAXERROR,L"NO FLAC STREAM FOUND");
 			}
+			else if((m_samples&&m_count<m_samples)||(m_endpos>=0&&m_endpos!=m_stream.Length()))
+			{
+				// Checked before the MD5, which can't match either. The position finds a file with an unknown
+				// total that ends inside its metadata or a frame header, which libFLAC doesn't report
+				m_framesize=-1;
+				Truncated();
+			}
 			else if(!finish())
 			{
 				m_framesize=-1;
@@ -110,16 +120,15 @@ long CFlacDecoder::Read()
 			}
 			else
 			{
-				if(m_samples&&m_count!=m_samples)	// A total of 0 in STREAMINFO means unknown, so can't be checked
+				if(m_samples&&m_count>m_samples)	// A total of 0 in STREAMINFO means unknown, so can't be checked
 				{
 					m_framesize=-1;
-					if(m_count<m_samples)
-						Truncated();
-					else
-						wcscpy_s(m_str,MAXERROR,L"EXTRA SAMPLES");
+					wcscpy_s(m_str,MAXERROR,L"EXTRA SAMPLES");
 				}
 			}
 		}
+		else
+			UpdateEndPos();
 	}
 	return m_framesize;
 }
@@ -209,6 +218,12 @@ void CFlacDecoder::error_callback(FLAC__StreamDecoderErrorStatus error)
 	default:
 		swprintf_s(m_str,MAXERROR,L"DECODER_ERROR (%d)",(int)error);
 	}
+}
+
+void CFlacDecoder::UpdateEndPos()
+{
+	FLAC__uint64 pos;
+	m_endpos=get_decode_position(&pos)?(__int64)pos:-1;
 }
 
 void CFlacDecoder::Truncated()

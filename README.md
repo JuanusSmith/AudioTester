@@ -18,6 +18,19 @@ AudioTester was written by **James Chapman** ([vuplayer.com](http://www.vuplayer
 - Select the results with **Ctrl+A** and copy them with **Ctrl+C**.
 - The system menu (click the window icon) has **About AudioTester**, which shows the codec library versions.
 
+## What changed in 1.7.3 (2026)
+
+- **Results replaced or split:** the app took "all threads idle" to mean a scan was done, but a thread could wake late, or go idle just before more files were added. Results could then be overwritten by `0 files scanned`, or shown as several partial summaries with counts like `[1/0]`. It now counts the results of the files added.
+- **Second launch with several files:** they were handed over one at a time, so if a small file finished before the next one arrived, its result was replaced. They are now sent together and scanned as one batch.
+- **Lost results:** results were sent as window messages, which Windows drops once 10,000 are waiting. They now go through a queue.
+- **DSD WavPack:** valid `.wv` files holding DSD audio were reported as `UNABLE TO OPEN DECODER`.
+- **Lyrics3v1 MP3 tags:** a valid tag was usually reported as `BAD LYRICS3v1 TAG` when the audio before it contained a zero byte.
+- **Truncated FLAC:** a file with no stored length that ended inside its metadata or one byte into a frame header passed. A file cut exactly between frames was reported as `MD5_MISMATCH` instead of `TRUNCATED`.
+- **MP3 error times:** `LOST SYNC` times included any false frame headers found while re-syncing.
+- **Results list:** two failed files whose names Explorer sorts as equal are both listed.
+- **Folder scan:** only junctions and symlinks are skipped, not every reparse point (such as OneDrive folders).
+- **Tests:** 6 more test files covering these fixes (35 in total), and the GUI test checks that a second launch forwards several files as one batch.
+
 ## What changed in 1.7.2 (2026)
 
 - **All processors used:** one worker thread per logical processor, across all processor groups, instead of at most 16. With more than 16 threads, a single shared progress bar shows overall progress instead of one bar per thread.
@@ -75,12 +88,12 @@ AudioTester was written by **James Chapman** ([vuplayer.com](http://www.vuplayer
 
 The `tests/` folder (added in 1.7.1) holds:
 
-- **`make_test_files.cpp`**: writes known-good files for every format (FLAC with and without a stored length, Ogg Vorbis, WavPack with MD5, and MP3 with and without CRCs or an ID3v2 tag, and in free format).
+- **`make_test_files.cpp`**: writes known-good files for every format (FLAC with and without a stored length, Ogg Vorbis, WavPack with MD5 and with DSD audio, and MP3 with and without CRCs or an ID3v2 tag, and in free format).
 - **`make_damaged_files.py`**: makes damaged copies (truncated, flipped bytes, a broken frame header, damaged CRC-protected data, a malformed ID3v2 tag, junk and empty files) and an `expected.txt` listing the right result for each file.
 - **`decoder_test.cpp`**: runs each file through the same decoder loop as the app, in both in-memory and buffered read modes.
-- **`gui_test.ps1`**: starts the real app window, reads its results and checks them against `expected.txt`. It also checks that the window is per-monitor DPI aware and that a second launch with a relative path forwards its file to the open window. Use `-Data` to point it at a network path.
+- **`gui_test.ps1`**: starts the real app window, reads its results and checks them against `expected.txt`. It also checks that the window is per-monitor DPI aware and that a second launch with relative paths forwards its files to the open window. Use `-Data` to point it at a network path.
 
-All 29 test files give the expected result on both the x64 and Win32 builds. On the same files the original 1.7 exe wrongly fails the valid FLAC with an unknown length, ignores the second launch, and finds no files at all on a network path.
+In 1.7.2, all 29 test files gave the expected result on both the x64 and Win32 builds. The 6 added in 1.7.3 have been checked with a MinGW x64 build under Wine, not yet with the Visual Studio builds. On the same files the original 1.7 exe wrongly fails the valid FLAC with an unknown length, ignores the second launch, and finds no files at all on a network path.
 
 ## Building
 
@@ -102,6 +115,8 @@ The output is `x64\Release\AudioTester.exe` and `Release\AudioTester.exe`. This 
 - Results can only be copied from the window, not saved to a file.
 
 ## Version history
+
+**1.7.3** (unofficial, 24 December 2026): fixes for lost, split or overwritten results, DSD WavPack, Lyrics3v1 tags and truncated FLAC detection, as described above.
 
 **1.7.2** (unofficial, 18 October 2026): uses all processors, per-monitor DPI, free-format MP3 support, a leak fix, corrected version info and a warning-free build, as described above.
 

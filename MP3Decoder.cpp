@@ -107,9 +107,9 @@ long CMP3Decoder::Read()
 	{
 		if(m_samplepos)
 		{
+			float f=(float)m_samplepos;		// before Resync, which adds to it for each false header
 			if(Resync())
 			{
-				float f=(float)m_samplepos;
 				f/=m_rate;
 				swprintf_s(m_error,MAXERROR,L"LOST SYNC @ %dm %02ds",((int)f)/60,((int)f)%60);
 			}
@@ -198,12 +198,13 @@ int CMP3Decoder::GetLyricsLength()
 				char buf2[5100];
 				if(m_stream.Read(buf2,5100)==5100)
 				{
-					buf2[5099]=0;
-					char* c=strstr(buf2,"LYRICSBEGIN");
-					if(c)
-						return (int)(5100-(c-buf2));
-					else
-						wcscpy_s(m_error,MAXERROR,L"BAD LYRICS3v1 TAG");
+					// Usually part of buf2 is audio, which can contain zeros, so it can't be searched as a string
+					for(int i=5100-9-11;i>=0;i--)
+					{
+						if(!memcmp(buf2+i,"LYRICSBEGIN",11))
+							return 5100-i;
+					}
+					wcscpy_s(m_error,MAXERROR,L"BAD LYRICS3v1 TAG");
 				}
 			}
 		}

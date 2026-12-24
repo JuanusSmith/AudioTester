@@ -43,14 +43,19 @@ using namespace std;
 #pragma comment(linker,"\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #pragma comment(lib,"shlwapi.lib")
 
-// Sorts results the way Explorer does: ignoring case, with numbers in numeric order
+// Sorts results the way Explorer does: ignoring case, with numbers in numeric order.
+// Names that compare equal that way can still be different files, so fall back to an exact comparison
 struct PathLess
 {
-	bool operator()(const wstring& a, const wstring& b) const { return StrCmpLogicalW(a.c_str(), b.c_str()) < 0; }
+	bool operator()(const wstring& a, const wstring& b) const
+	{
+		int i = StrCmpLogicalW(a.c_str(), b.c_str());
+		return i ? i < 0 : a < b;
+	}
 };
 
 #define WINDOWTITLE					_TEXT("AudioTester")
-#define STR_ABOUT						_TEXT("AudioTester version 1.7.2 (unofficial build)\r\nCopyright © 2015 James Chapman \r\nhttp://www.vuplayer.com\r\nUpdated 2026 with bug fixes and current codec libraries\r\n")
+#define STR_ABOUT						_TEXT("AudioTester version 1.7.3 (unofficial build)\r\nCopyright © 2015 James Chapman \r\nhttp://www.vuplayer.com\r\nUpdated 2026 with bug fixes and current codec libraries\r\n")
 #define STR_ABOUTMENU				_TEXT("About AudioTester")
 #define STR_START						_TEXT("Drop files/folders here")
 #define STR_FILEERROR				_TEXT("UNABLE TO OPEN DECODER")
@@ -70,9 +75,7 @@ struct PathLess
 #define MAXBARS							16		// more threads than this share one progress bar
 #define AGGREGATE						1000	// range of the shared progress bar
 #define MAXTEXT							256
-#define MSG_TEXT						WM_APP+42
-#define MSG_FINISHED				WM_APP+43
-#define MSG_PERCENT					WM_APP+44
+#define MSG_RESULTS					WM_APP+42
 #define ID_ABOUT						1974
 #define TIMER								20
 #define SHELL_MUSIC					237
@@ -83,15 +86,16 @@ void ResizeControls(HWND hwnd);
 void UpdateFont();
 void StartThreads(HWND hwnd);
 void StopThreads();
-bool AllFinished();
 void UpdateProgress();
-wchar_t* CopyString(const wchar_t* str);
 void OnDrop(HDROP drop);
 void CheckFile(const wchar_t* filename);
 void ScanFolder(const wchar_t* folder);
 void AddFile(const wchar_t* filename);
 bool GetNext(wstring& filename);
-void SetText(wchar_t* filename, wchar_t* error);
+void AddResult(const wstring& filename, bool failed, const wstring& error);
+void ShowResults();
+void CheckFinished();
+void ShowSummary();
 wstring MakeLongPath(const wchar_t* filename);
 wstring DisplayPath(const wchar_t* path);
 void AddArguments(int argc, LPWSTR* argv);
@@ -105,20 +109,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK EditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 DWORD WINAPI ThreadProc(LPVOID param);
 
+// Outcome of one file, passed from a worker thread to the UI thread
+struct RESULT
+{
+	wstring filename;
+	bool failed;
+	wstring error;
+};
+
 HINSTANCE g_hInst;
 HWND g_hWnd;
 HWND g_hEdit;
 HWND g_hButton;
 CDecoders* g_decoders;
 int g_cpus;
-int g_filecount;
-int g_filetotal;
+int g_filecount;			// results received, UI thread only
+int g_filetotal;			// files added, less any cancelled, UI thread only
+bool g_scanning;			// from the first file added until the summary is shown, UI thread only
 ULONGLONG g_timer;
 float g_elapsed;
 HANDLE g_hTerminate;
 HANDLE g_hPending;
 vector<HANDLE> g_hThread;
-vector<HANDLE> g_hFinished;
 vector<int> g_progress;		// per thread, written by the thread
 vector<int> g_range;		// per thread, written by the thread
 int g_bars;					// one bar per thread, or one shared bar when there are more than MAXBARS threads
@@ -128,9 +140,10 @@ int g_width;
 CRITICAL_SECTION g_critical;
 wstring g_text;
 wchar_t g_buf[MAXTEXT];
-list<wstring> g_list;
+list<wstring> g_list;		// files waiting, guarded by g_critical
+list<RESULT> g_results;		// files done but not shown yet, guarded by g_critical
 list<wstring> g_passes;
-map<wstring, wstring, PathLess> g_errors;
+multimap<wstring, wstring, PathLess> g_errors;
 WNDPROC g_editproc;
 HFONT g_font;
 int g_dpi=96;			// of the monitor the window is on
@@ -225,13 +238,6 @@ void Cleanup()
 {
 	KillTimer(g_hWnd, TIMER);
 	StopThreads();
-	// Free the strings of any results the threads posted that never got shown
-	MSG msg;
-	while (PeekMessage(&msg, g_hWnd, MSG_TEXT, MSG_TEXT, PM_REMOVE))
-	{
-		delete[] (wchar_t*)msg.wParam;
-		delete[] (wchar_t*)msg.lParam;
-	}
 	delete g_decoders;
 	if (g_font)
 		DeleteObject(g_font);
@@ -287,7 +293,6 @@ void StartThreads(HWND hwnd)
 	g_hPending = CreateEvent(0, 1, 0, 0);
 	InitializeCriticalSection(&g_critical);
 	g_hThread.resize(g_cpus);
-	g_hFinished.resize(g_cpus);
 	g_progress.assign(g_cpus, 0);
 	g_range.assign(g_cpus, 1);
 	g_hProgress.resize(g_bars);
@@ -309,15 +314,12 @@ void StartThreads(HWND hwnd)
 	DWORD ingroup = 0;
 	for (int i = 0; i<g_cpus; i++)
 	{
-		g_hFinished[i] = CreateEvent(0, 1, 1, 0);
 		g_hThread[i] = CreateThread(0, 0, ThreadProc, (LPVOID)(INT_PTR)i, CREATE_SUSPENDED, 0);
 		if (!g_hThread[i])
 		{
 			// Run with the threads we have
-			CloseHandle(g_hFinished[i]);
 			g_cpus = i;
 			g_hThread.resize(i);
-			g_hFinished.resize(i);
 			break;
 		}
 		if (masks.size()>1)
@@ -347,21 +349,8 @@ void StopThreads()
 	for (int i = 0; i<g_cpus; i += MAXIMUM_WAIT_OBJECTS)
 		WaitForMultipleObjects((g_cpus - i > MAXIMUM_WAIT_OBJECTS) ? MAXIMUM_WAIT_OBJECTS : g_cpus - i, &g_hThread[i], 1, INFINITE);
 	for (int i = 0; i<g_cpus; i++)
-	{
 		CloseHandle(g_hThread[i]);
-		CloseHandle(g_hFinished[i]);
-	}
 	DeleteCriticalSection(&g_critical);
-}
-
-bool AllFinished()
-{
-	for (int i = 0; i<g_cpus; i += MAXIMUM_WAIT_OBJECTS)
-	{
-		if (WaitForMultipleObjects((g_cpus - i > MAXIMUM_WAIT_OBJECTS) ? MAXIMUM_WAIT_OBJECTS : g_cpus - i, &g_hFinished[i], 1, 0) != WAIT_OBJECT_0)
-			return 0;
-	}
-	return 1;
 }
 
 void UpdateProgress()
@@ -402,14 +391,6 @@ void UpdateProgress()
 		if (pos != SendMessage(g_hProgress[0], PBM_GETPOS, 0, 0))
 			SendMessage(g_hProgress[0], PBM_SETPOS, pos, 0);
 	}
-}
-
-wchar_t* CopyString(const wchar_t* str)
-{
-	const size_t size = wcslen(str) + 1;
-	wchar_t* copy = new wchar_t[size];
-	wcscpy_s(copy, size, str);
-	return copy;
 }
 
 void OnDrop(HDROP drop)
@@ -458,8 +439,10 @@ void ScanFolder(const wchar_t* folder)
 			str = path + data.cFileName;
 			if (data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)
 			{
-				// Skip . and .., and junctions/symlinks, which can loop back on themselves
-				if (wcscmp(data.cFileName, _TEXT(".")) && wcscmp(data.cFileName, _TEXT("..")) && !(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
+				// Skip . and .., and junctions/symlinks, which can loop back on themselves. Other reparse points
+				// (e.g. OneDrive folders) are real folders. dwReserved0 holds the tag of a reparse point.
+				bool link = (data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(data.dwReserved0);
+				if (wcscmp(data.cFileName, _TEXT(".")) && wcscmp(data.cFileName, _TEXT("..")) && !link)
 					ScanFolder(str.c_str());
 			}
 			else
@@ -500,59 +483,105 @@ bool GetNext(wstring& filename)
 	return success;
 }
 
-void SetText(wchar_t* filename, wchar_t* error)
+void AddResult(const wstring& filename, bool failed, const wstring& error)
 {
-	if (filename)
+	// Called by the worker threads. Results are queued here rather than sent in messages, because
+	// PostMessage fails (losing the result) once 10,000 messages are waiting
+	RESULT result;
+	result.filename = filename;
+	result.failed = failed;
+	result.error = error;
+	EnterCriticalSection(&g_critical);
+	bool wake = g_results.empty();
+	g_results.push_back(result);
+	LeaveCriticalSection(&g_critical);
+	if (wake)
+		PostMessage(g_hWnd, MSG_RESULTS, 0, 0);		// if this fails the timer picks the result up
+}
+
+void ShowResults()
+{
+	list<RESULT> results;
+	EnterCriticalSection(&g_critical);
+	results.swap(g_results);
+	LeaveCriticalSection(&g_critical);
+	if (results.empty())
+		return;
+	for (list<RESULT>::const_iterator i = results.begin(); i != results.end(); i++)
 	{
-		swprintf_s(g_buf, MAXTEXT, _TEXT("[%d/%d]  "), ++g_filecount, g_filetotal);
-		g_text = g_buf;
-		g_text += DisplayPath(filename);
-		if (error)
-			g_errors[DisplayPath(filename)] = error;
+		g_filecount++;
+		if ((*i).failed)
+			g_errors.insert(make_pair(DisplayPath((*i).filename.c_str()), (*i).error));
 		else
-			g_passes.push_back(DisplayPath(filename));
+			g_passes.push_back(DisplayPath((*i).filename.c_str()));
 	}
-	else
+	swprintf_s(g_buf, MAXTEXT, _TEXT("[%d/%d]  "), g_filecount, g_filetotal);
+	g_text = g_buf;
+	g_text += DisplayPath(results.back().filename.c_str());
+	g_text += _TEXT("\r\n");
+	SetWindowText(g_hEdit, g_text.c_str());
+	UpdatePercent();
+	CheckFinished();
+}
+
+void CheckFinished()
+{
+	// Every file added gives exactly one result unless it's cancelled, so counting them tells when a scan
+	// is done. (Whether the threads are idle doesn't: one may not have woken up yet, or have just gone idle
+	// before more files were added.)
+	if (!g_scanning || g_filecount < g_filetotal)
+		return;
+	StopTimer();
+	ShowSummary();
+	g_scanning = 0;
+	g_filecount = g_filetotal = 0;
+	g_text = _TEXT("");
+	g_passes.clear();
+	g_errors.clear();
+	EnableWindow(g_hButton, 0);
+	SetWindowText(g_hWnd, WINDOWTITLE);
+}
+
+void ShowSummary()
+{
+	swprintf_s(g_buf, MAXTEXT, STR_RESULT, g_filecount, (g_filecount == 1) ? (STR_FILE) : (STR_FILES), g_filecount ? g_elapsed : 0);
+	g_text = g_buf;
+	swprintf_s(g_buf, MAXTEXT, _TEXT("\r\n---\r\n%zu %s %s"), g_errors.size(), (g_errors.size() == 1) ? (STR_FILE) : (STR_FILES), STR_ERROR);
+	g_text += g_buf;
+	for (multimap<wstring, wstring, PathLess>::const_iterator i = g_errors.begin(); i != g_errors.end(); i++)
 	{
-		swprintf_s(g_buf, MAXTEXT, STR_RESULT, g_filecount, (g_filecount == 1) ? (STR_FILE) : (STR_FILES), g_filecount ? g_elapsed : 0);
-		g_text = g_buf;
-		swprintf_s(g_buf, MAXTEXT, _TEXT("\r\n---\r\n%zu %s %s"), g_errors.size(), (g_errors.size() == 1) ? (STR_FILE) : (STR_FILES), STR_ERROR);
-		g_text += g_buf;
-		for (map<wstring, wstring, PathLess>::const_iterator i = g_errors.begin(); i != g_errors.end(); i++)
+		g_text += _TEXT("\r\n");
+		g_text += (*i).first;
+		if (!(*i).second.empty())
 		{
-			g_text += _TEXT("\r\n");
-			g_text += (*i).first;
-			if (!(*i).second.empty())
-			{
-				g_text += _TEXT("\t(");
-				g_text += (*i).second;
-				g_text += ')';
-			}
+			g_text += _TEXT("\t(");
+			g_text += (*i).second;
+			g_text += ')';
 		}
-		swprintf_s(g_buf, MAXTEXT, _TEXT("\r\n---\r\n%zu %s %s"), g_passes.size(), (g_passes.size() == 1) ? (STR_FILE) : (STR_FILES), STR_PASS);
-		g_text += g_buf;
-		g_passes.sort(PathLess());
-		for (list<wstring>::const_iterator i = g_passes.begin(); i != g_passes.end(); i++)
-		{
-			g_text += _TEXT("\r\n");
-			g_text += *i;
-		}
+	}
+	swprintf_s(g_buf, MAXTEXT, _TEXT("\r\n---\r\n%zu %s %s"), g_passes.size(), (g_passes.size() == 1) ? (STR_FILE) : (STR_FILES), STR_PASS);
+	g_text += g_buf;
+	g_passes.sort(PathLess());
+	for (list<wstring>::const_iterator i = g_passes.begin(); i != g_passes.end(); i++)
+	{
+		g_text += _TEXT("\r\n");
+		g_text += *i;
 	}
 	g_text += _TEXT("\r\n");
 	SetWindowText(g_hEdit, (g_text.c_str()));
-	if (filename)
-		delete[] filename;
-	if (error)
-		delete[] error;
 }
 
 void SetPending()
 {
-	if (AllFinished())
+	if (!g_scanning)
+	{
+		g_scanning = 1;
 		StartTimer();
+	}
 	SetEvent(g_hPending);
 	EnableWindow(g_hButton, 1);
 	UpdatePercent();
+	CheckFinished();	// in case nothing was added
 }
 
 void StartTimer()
@@ -610,16 +639,21 @@ void AddArguments(int argc, LPWSTR* argv)
 
 void ForwardArguments(HWND hwnd, int argc, LPWSTR* argv)
 {
-	// Send full paths, because the running instance has a different current folder
+	// Send full paths, because the running instance has a different current folder. They all go in one message,
+	// each null terminated, so that they're scanned together: the results of a scan replace the previous ones
+	wstring paths;
 	for (int i = 1; argv && i < argc; i++)
 	{
-		wstring path = MakeLongPath(argv[i]);
-		COPYDATASTRUCT cds;
-		cds.dwData = ID_ABOUT;
-		cds.cbData = (DWORD)((path.size() + 1) * sizeof(wchar_t));
-		cds.lpData = (PVOID)path.c_str();
-		SendMessage(hwnd, WM_COPYDATA, 0, (LPARAM)&cds);
+		paths += MakeLongPath(argv[i]);
+		paths += L'\0';
 	}
+	if (paths.empty())
+		return;
+	COPYDATASTRUCT cds;
+	cds.dwData = ID_ABOUT;
+	cds.cbData = (DWORD)(paths.size() * sizeof(wchar_t));
+	cds.lpData = (PVOID)paths.data();
+	SendMessage(hwnd, WM_COPYDATA, 0, (LPARAM)&cds);
 }
 
 wstring Widen(const char* str)
@@ -655,9 +689,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 		if ((HIWORD(wParam) == BN_CLICKED) && ((HWND)lParam == g_hButton))
 		{
 			EnterCriticalSection(&g_critical);
+			g_filetotal -= (int)g_list.size();
 			g_list.clear();
 			LeaveCriticalSection(&g_critical);
 			EnableWindow(g_hButton, 0);
+			UpdatePercent();
+			CheckFinished();	// in case no files were in progress
 			return 0;
 		}
 		break;
@@ -679,14 +716,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 		if ((cds->dwData == ID_ABOUT) && cds->lpData && (cds->cbData >= sizeof(wchar_t)))
 		{
 			// Don't trust the sender to have null terminated the string
-			wstring path((const wchar_t*)cds->lpData, cds->cbData / sizeof(wchar_t));
-			path.resize(wcslen(path.c_str()));
-			CheckFile(path.c_str());
+			wstring paths((const wchar_t*)cds->lpData, cds->cbData / sizeof(wchar_t));
+			for (size_t i = 0; i < paths.size(); i += wcslen(paths.c_str() + i) + 1)
+			{
+				if (paths[i])
+					CheckFile(paths.c_str() + i);
+			}
 			SetPending();
 		}
 		return 1;
 	}
 	case WM_TIMER:
+		ShowResults();
 		UpdateProgress();
 		return 0;
 	case WM_DPICHANGED:
@@ -699,25 +740,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 		ResizeControls(hwnd);
 		return 0;
 	}
-	case MSG_TEXT:
-		SetText((wchar_t*)wParam, (wchar_t*)lParam);
-		return 0;
-	case MSG_PERCENT:
-		UpdatePercent();
-		return 0;
-	case MSG_FINISHED:
-		SetEvent(g_hFinished[wParam]);
-		if (AllFinished())
-		{
-			StopTimer();
-			SetText(0, 0);
-			g_filecount = g_filetotal = 0;
-			g_text = _TEXT("");
-			g_passes.clear();
-			g_errors.clear();
-			EnableWindow(g_hButton, 0);
-			SetWindowText(g_hWnd, WINDOWTITLE);
-		}
+	case MSG_RESULTS:
+		ShowResults();
 		return 0;
 	}
 	return DefWindowProc(hwnd, msg, wParam, lParam);
@@ -751,8 +775,6 @@ DWORD WINAPI ThreadProc(LPVOID param)
 	CDecoder* decoder;
 	__int64 total;
 	long count;
-	wchar_t* file;
-	wchar_t* error;
 	__int64 samplecount;
 	g_progress[n] = 0;
 	HANDLE h[2];
@@ -761,16 +783,14 @@ DWORD WINAPI ThreadProc(LPVOID param)
 	DWORD a = WaitForMultipleObjects(2, h, 0, INFINITE);
 	while (a != WAIT_OBJECT_0)
 	{
-		ResetEvent(g_hFinished[n]);
 		while ((WaitForSingleObject(g_hTerminate, 0) != WAIT_OBJECT_0) && (GetNext(filename)))
 		{
-			file = CopyString(filename.c_str());
 			// No lock needed: the decoder list is read-only, and CStream serialises whole-file loads itself
 			decoder = g_decoders->OpenDecoder(filename.c_str());
 			if (decoder)
 			{
 				samplecount = decoder->GetSampleCount();
-				if (!samplecount)
+				if (samplecount <= 0)		// unknown
 					samplecount = 0xffffff;
 				g_progress[n] = 0;
 				g_range[n] = (int)(samplecount >> 8);	// the UI thread's timer applies it
@@ -782,21 +802,13 @@ DWORD WINAPI ThreadProc(LPVOID param)
 					g_progress[n] = (int)(total >> 8);
 					count = decoder->Read();
 				}
-				error = (count<0) ? CopyString(decoder->GetLastError()) : 0;
+				AddResult(filename, count<0, (count<0) ? decoder->GetLastError() : _TEXT(""));
 				delete decoder;
 			}
 			else
-				error = CopyString(STR_FILEERROR);
-			// The UI thread frees the strings, or Cleanup does if the window closes first
-			if (!PostMessage(g_hWnd, MSG_TEXT, (WPARAM)file, (LPARAM)error))
-			{
-				delete[] file;
-				delete[] error;
-			}
-			PostMessage(g_hWnd, MSG_PERCENT, 0, 0);
+				AddResult(filename, 1, STR_FILEERROR);
 		}
 		g_progress[n] = 0;
-		PostMessage(g_hWnd, MSG_FINISHED, n, 0);
 		a = WaitForMultipleObjects(2, h, 0, INFINITE);
 	}
 	return 0;
